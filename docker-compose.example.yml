@@ -1,0 +1,11 @@
+# Add alongside your immich-server service (same compose project / network).
+services:
+  immich-face-sync:
+    build: .
+    container_name: immich-face-sync
+    user: "1000:1000"        # owner of the synced files
+    volumes:
+      - ./config.toml:/config/config.toml:ro
+      - /path/to/sync:/sync
+    depends_on: [immich-server]
+    restart: unless-stopped

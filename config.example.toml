@@ -1,0 +1,26 @@
+immich_url = "http://immich-server:2283"
+interval = 3600          # seconds between syncs; 0 = run once and exit
+
+# One [[job]] per target folder. api_key decides whose library/faces are used,
+# so different Immich users = different keys. People are names (case-insensitive) or person ids.
+
+# Photos where Alice and Bob appear together
+[[job]]
+api_key = "ALICE_API_KEY"
+people = ["Alice", "Bob"]
+match = "all"
+target = "/sync/alice-and-bob"
+
+# Every photo of Alice, Bob or Carol (solo or together)
+[[job]]
+api_key = "ALICE_API_KEY"
+people = ["Alice", "Bob", "Carol"]
+match = "any"            # default
+target = "/sync/family"
+prune = true             # delete files no longer matching. Only use on a folder dedicated to this job!
+
+# Another Immich user's faces
+[[job]]
+api_key = "DAVE_API_KEY"
+people = ["Erin"]
+target = "/sync/erin"
