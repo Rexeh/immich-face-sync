@@ -1,9 +1,15 @@
 # Add alongside your immich-server service (same compose project / network).
 services:
   immich-face-sync:
-    build: .
+    build: https://github.com/Rexeh/immich-face-sync.git#main   # or `build: .` from a local clone
+    image: immich-face-sync:local
+    # Komodo, Portainer and `docker compose pull` try to pull every image first, which fails for a
+    # locally built one. `build` makes them build from source instead.
+    pull_policy: build
     container_name: immich-face-sync
     volumes:
       - ./config.toml:/config/config.toml:ro
-    depends_on: [immich-server]
+    depends_on:
+      immich-server:
+        condition: service_healthy   # don't start until Immich answers (it also waits up to 5 min itself)
     restart: unless-stopped
