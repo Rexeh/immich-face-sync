@@ -1,6 +1,6 @@
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
-use std::{collections::HashSet, error::Error, fs, thread, time::Duration};
+use std::{collections::HashMap, error::Error, fs, thread, time::Duration};
 
 type Res<T> = Result<T, Box<dyn Error>>;
 
@@ -52,8 +52,14 @@ struct Id {
     id: String,
 }
 #[derive(Deserialize)]
+struct Asset {
+    id: String,
+    #[serde(rename = "ownerId")]
+    owner_id: String,
+}
+#[derive(Deserialize)]
 struct SearchPage {
-    items: Vec<Id>,
+    items: Vec<Asset>,
     #[serde(rename = "nextPage")]
     next_page: Option<String>,
 }
@@ -91,14 +97,14 @@ impl Api<'_> {
         Ok(out)
     }
 
-    /// Asset ids matching a metadata search filter (Immich ANDs personIds).
-    fn search(&self, filter: Value, out: &mut HashSet<String>) -> Res<()> {
+    /// Asset id -> owner id for a metadata search filter (Immich ANDs personIds).
+    fn search(&self, filter: Value, out: &mut HashMap<String, String>) -> Res<()> {
         for page in 1.. {
             let mut body = filter.clone();
             body["page"] = json!(page);
             body["size"] = json!(1000);
             let s: Search = self.send("POST", "/search/metadata", body)?;
-            out.extend(s.assets.items.into_iter().map(|a| a.id));
+            out.extend(s.assets.items.into_iter().map(|a| (a.id, a.owner_id)));
             if s.assets.next_page.is_none() {
                 break;
             }
@@ -147,10 +153,17 @@ fn resolve(people: &[Named], wanted: &[String]) -> Res<Vec<String>> {
         .collect()
 }
 
+/// Album assets to remove: no longer matching AND owned by this job's user. Immich's album search
+/// returns every member's photos in a shared album, so without the owner check one user's job
+/// would remove another user's photos.
+fn to_remove<'a>(have: &'a HashMap<String, String>, want: &HashMap<String, String>, me: &str) -> Vec<&'a String> {
+    have.iter().filter(|(id, owner)| *owner == me && !want.contains_key(*id)).map(|(id, _)| id).collect()
+}
+
 fn run_job(agent: &ureq::Agent, base: &str, job: &Job) -> Res<()> {
     let api = Api { agent, base, key: &job.api_key };
     let ids = resolve(&api.people()?, &job.people)?;
-    let mut want = HashSet::new();
+    let mut want = HashMap::new();
     match job.mode {
         Mode::All => api.search(json!({"personIds": ids}), &mut want)?,
         Mode::Any => {
@@ -160,13 +173,16 @@ fn run_job(agent: &ureq::Agent, base: &str, job: &Job) -> Res<()> {
         }
     }
     let album = api.album(&job.album)?;
-    let mut have = HashSet::new();
+    let mut have = HashMap::new();
     api.search(json!({"albumIds": [album]}), &mut have)?;
 
-    let add: Vec<_> = want.difference(&have).collect();
+    let add: Vec<_> = want.keys().filter(|id| !have.contains_key(*id)).collect();
     api.change("PUT", &album, &add)?;
     // Only reached when every API call above succeeded, so an outage can't empty the album.
-    let remove: Vec<_> = if job.prune { have.difference(&want).collect() } else { vec![] };
+    let remove = match job.prune {
+        true => to_remove(&have, &want, &api.get::<Id>("/users/me")?.id),
+        false => vec![],
+    };
     api.change("DELETE", &album, &remove)?;
     println!("{}: {} matching, +{} -{}", job.album, want.len(), add.len(), remove.len());
     Ok(())
@@ -248,6 +264,14 @@ mod tests {
         assert_eq!(next_wait(3600, false), 3600);
         assert_eq!(next_wait(3600, true), RETRY_AFTER_FAILURE);
         assert_eq!(next_wait(60, true), 60); // never later than the normal interval
+    }
+
+    #[test]
+    fn prune_only_removes_own_photos() {
+        let m = |v: &[(&str, &str)]| v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<HashMap<_, _>>();
+        let have = m(&[("keep", "me"), ("stale", "me"), ("theirs", "other")]);
+        let want = m(&[("keep", "me"), ("new", "me")]);
+        assert_eq!(to_remove(&have, &want, "me"), vec!["stale"]);
     }
 
     #[test]

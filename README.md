@@ -8,10 +8,10 @@ It's a static Rust binary on a `scratch` image (about 3 MB). It doesn't download
 - Each job uses its own API key, so you can sync faces from several Immich users.
 
 The album is found by name, including albums shared with you, and created if it doesn't exist.
-New matching photos are added on every run. With `prune = true`, photos that no longer match are removed from the album (never from your library).
+New matching photos are added on every run. With `prune = true`, photos that no longer match are removed from the album (never from your library). A job only ever removes photos owned by its own user, so in a shared album it never touches photos other people added.
 
 ## Setup
-1. In Immich, go to Account Settings → API Keys and create a key for each user (it needs `person.read`, `asset.read`, `album.read`, `album.create`, `albumAsset.create` and `albumAsset.delete`; or use "all").
+1. In Immich, go to Account Settings → API Keys and create a key for each user (it needs `person.read`, `asset.read`, `album.read`, `album.create`, `albumAsset.create`, plus `albumAsset.delete` and `user.read` if you use `prune`; or use "all").
 2. `cp config.example.toml config.toml` and edit it.
 3. Add the service from `docker-compose.example.yml` to your Immich compose file, then run `docker compose up -d immich-face-sync`.
    It builds straight from this repo, so you don't need to clone it. Keep `pull_policy: build` if you deploy with Komodo, Portainer or anything else that pulls images first.
