@@ -1,6 +1,6 @@
 use serde::{de::DeserializeOwned, Deserialize};
-use serde_json::json;
-use std::{collections::HashMap, error::Error, fs, io, path::PathBuf, thread, time::Duration};
+use serde_json::{json, Value};
+use std::{collections::HashSet, error::Error, fs, thread, time::Duration};
 
 type Res<T> = Result<T, Box<dyn Error>>;
 
@@ -21,7 +21,7 @@ struct Job {
     people: Vec<String>, // person names or ids
     #[serde(default, rename = "match")]
     mode: Mode,
-    target: PathBuf,
+    album: String,
     #[serde(default)]
     prune: bool,
 }
@@ -34,26 +34,26 @@ enum Mode {
     All, // photos with all of the people together
 }
 
+/// A person or an album: both are looked up by name.
 #[derive(Deserialize)]
-struct Person {
+struct Named {
     id: String,
+    #[serde(alias = "albumName")]
     name: String,
 }
 #[derive(Deserialize)]
 struct People {
-    people: Vec<Person>,
+    people: Vec<Named>,
     #[serde(rename = "hasNextPage", default)]
     has_next_page: bool,
 }
 #[derive(Deserialize)]
-struct Asset {
+struct Id {
     id: String,
-    #[serde(rename = "originalFileName")]
-    original_file_name: String,
 }
 #[derive(Deserialize)]
 struct SearchPage {
-    items: Vec<Asset>,
+    items: Vec<Id>,
     #[serde(rename = "nextPage")]
     next_page: Option<String>,
 }
@@ -69,18 +69,20 @@ struct Api<'a> {
 }
 
 impl Api<'_> {
-    fn get(&self, path: &str) -> Res<ureq::Response> {
-        Ok(self.agent.get(&format!("{}/api{path}", self.base)).set("x-api-key", self.key).call()?)
+    fn req(&self, method: &str, path: &str) -> ureq::Request {
+        self.agent.request(method, &format!("{}/api{path}", self.base)).set("x-api-key", self.key)
     }
-    fn post<T: DeserializeOwned>(&self, path: &str, body: serde_json::Value) -> Res<T> {
-        let r = self.agent.post(&format!("{}/api{path}", self.base)).set("x-api-key", self.key).send_json(body)?;
-        Ok(r.into_json()?)
+    fn get<T: DeserializeOwned>(&self, path: &str) -> Res<T> {
+        Ok(self.req("GET", path).call()?.into_json()?)
+    }
+    fn send<T: DeserializeOwned>(&self, method: &str, path: &str, body: Value) -> Res<T> {
+        Ok(self.req(method, path).send_json(body)?.into_json()?)
     }
 
-    fn people(&self) -> Res<Vec<Person>> {
+    fn people(&self) -> Res<Vec<Named>> {
         let mut out = vec![];
         for page in 1.. {
-            let p: People = self.get(&format!("/people?withHidden=true&size=1000&page={page}"))?.into_json()?;
+            let p: People = self.get(&format!("/people?withHidden=true&size=1000&page={page}"))?;
             out.extend(p.people);
             if !p.has_next_page {
                 break;
@@ -89,13 +91,14 @@ impl Api<'_> {
         Ok(out)
     }
 
-    /// Assets containing every person in `ids` (Immich ANDs personIds).
-    fn search(&self, ids: &[String], out: &mut HashMap<String, String>) -> Res<()> {
+    /// Asset ids matching a metadata search filter (Immich ANDs personIds).
+    fn search(&self, filter: Value, out: &mut HashSet<String>) -> Res<()> {
         for page in 1.. {
-            let s: Search = self.post("/search/metadata", json!({"personIds": ids, "page": page, "size": 1000}))?;
-            for a in s.assets.items {
-                out.insert(file_name(&a), a.id);
-            }
+            let mut body = filter.clone();
+            body["page"] = json!(page);
+            body["size"] = json!(1000);
+            let s: Search = self.send("POST", "/search/metadata", body)?;
+            out.extend(s.assets.items.into_iter().map(|a| a.id));
             if s.assets.next_page.is_none() {
                 break;
             }
@@ -103,10 +106,20 @@ impl Api<'_> {
         Ok(())
     }
 
-    fn download(&self, id: &str, dest: &PathBuf) -> Res<()> {
-        let part = dest.with_file_name(format!("{}.part", dest.file_name().unwrap().to_string_lossy()));
-        io::copy(&mut self.get(&format!("/assets/{id}/original"))?.into_reader(), &mut fs::File::create(&part)?)?;
-        Ok(fs::rename(part, dest)?) // rename so a crash never leaves a truncated file under the real name
+    /// Owned or shared album with this name, created if missing.
+    fn album(&self, name: &str) -> Res<String> {
+        if let Some(id) = find(&self.get::<Vec<Named>>("/albums")?, name)? {
+            return Ok(id);
+        }
+        println!("creating album '{name}'");
+        Ok(self.send::<Id>("POST", "/albums", json!({"albumName": name}))?.id)
+    }
+
+    fn change(&self, method: &str, album: &str, ids: &[&String]) -> Res<()> {
+        for chunk in ids.chunks(1000) {
+            self.send::<Value>(method, &format!("/albums/{album}/assets"), json!({"ids": chunk}))?;
+        }
+        Ok(())
     }
 }
 
@@ -114,62 +127,48 @@ fn is_uuid(s: &str) -> bool {
     s.len() == 36 && s.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
 }
 
-fn resolve(people: &[Person], wanted: &[String]) -> Res<Vec<String>> {
-    wanted
-        .iter()
-        .map(|w| {
-            if is_uuid(w) {
-                return Ok(w.clone());
-            }
-            let hits: Vec<_> = people.iter().filter(|p| p.name.eq_ignore_ascii_case(w)).collect();
-            match hits[..] {
-                [p] => Ok(p.id.clone()),
-                [] => Err(format!("no person named '{w}'").into()),
-                _ => Err(format!("several people named '{w}', use the person id").into()),
-            }
-        })
-        .collect()
+/// Id of the single item with this name (case-insensitive); error if several match.
+fn find(items: &[Named], name: &str) -> Res<Option<String>> {
+    let hits: Vec<_> = items.iter().filter(|p| p.name.eq_ignore_ascii_case(name)).collect();
+    match hits[..] {
+        [p] => Ok(Some(p.id.clone())),
+        [] => Ok(None),
+        _ => Err(format!("several named '{name}', use the id").into()),
+    }
 }
 
-/// Local file name; asset id prefix avoids collisions, sanitising stops path traversal from server data.
-fn file_name(a: &Asset) -> String {
-    let safe: String = a.original_file_name.chars().map(|c| if matches!(c, '/' | '\\' | '\0') { '_' } else { c }).collect();
-    format!("{}_{safe}", a.id)
+fn resolve(people: &[Named], wanted: &[String]) -> Res<Vec<String>> {
+    wanted
+        .iter()
+        .map(|w| match is_uuid(w) {
+            true => Ok(w.clone()),
+            false => find(people, w)?.ok_or_else(|| format!("no person named '{w}'").into()),
+        })
+        .collect()
 }
 
 fn run_job(agent: &ureq::Agent, base: &str, job: &Job) -> Res<()> {
     let api = Api { agent, base, key: &job.api_key };
     let ids = resolve(&api.people()?, &job.people)?;
-    let mut want = HashMap::new();
+    let mut want = HashSet::new();
     match job.mode {
-        Mode::All => api.search(&ids, &mut want)?,
+        Mode::All => api.search(json!({"personIds": ids}), &mut want)?,
         Mode::Any => {
             for id in &ids {
-                api.search(std::slice::from_ref(id), &mut want)?
+                api.search(json!({"personIds": [id]}), &mut want)?
             }
         }
     }
-    fs::create_dir_all(&job.target)?;
-    let mut added = 0;
-    for (name, id) in &want {
-        let dest = job.target.join(name);
-        if !dest.exists() {
-            api.download(id, &dest)?;
-            added += 1;
-        }
-    }
-    let mut removed = 0;
-    // Only reached when every API call above succeeded, so an outage can't empty the folder.
-    if job.prune {
-        for e in fs::read_dir(&job.target)? {
-            let e = e?;
-            if e.file_type()?.is_file() && !want.contains_key(&*e.file_name().to_string_lossy()) {
-                fs::remove_file(e.path())?;
-                removed += 1;
-            }
-        }
-    }
-    println!("{}: {} assets, +{added} -{removed}", job.target.display(), want.len());
+    let album = api.album(&job.album)?;
+    let mut have = HashSet::new();
+    api.search(json!({"albumIds": [album]}), &mut have)?;
+
+    let add: Vec<_> = want.difference(&have).collect();
+    api.change("PUT", &album, &add)?;
+    // Only reached when every API call above succeeded, so an outage can't empty the album.
+    let remove: Vec<_> = if job.prune { have.difference(&want).collect() } else { vec![] };
+    api.change("DELETE", &album, &remove)?;
+    println!("{}: {} matching, +{} -{}", job.album, want.len(), add.len(), remove.len());
     Ok(())
 }
 
@@ -177,11 +176,11 @@ fn main() -> Res<()> {
     let path = std::env::var("CONFIG").unwrap_or_else(|_| "/config/config.toml".into());
     let cfg: Config = toml::from_str(&fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?)?;
     let base = cfg.immich_url.trim_end_matches('/');
-    let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(10)).build();
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(60)).build();
     loop {
         for job in &cfg.job {
             if let Err(e) = run_job(&agent, base, job) {
-                eprintln!("{}: {e}", job.target.display());
+                eprintln!("{}: {e}", job.album);
             }
         }
         if cfg.interval == 0 {
@@ -195,13 +194,13 @@ fn main() -> Res<()> {
 mod tests {
     use super::*;
 
-    fn p(id: &str, name: &str) -> Person {
-        Person { id: id.into(), name: name.into() }
+    fn n(id: &str, name: &str) -> Named {
+        Named { id: id.into(), name: name.into() }
     }
 
     #[test]
     fn resolves_names_and_ids() {
-        let people = [p("1", "Alice"), p("2", "Bob"), p("3", "Bob")];
+        let people = [n("1", "Alice"), n("2", "Bob"), n("3", "Bob")];
         let uuid = "0b9e6d4c-1a2b-4c3d-8e9f-0123456789ab".to_string();
         assert_eq!(resolve(&people, &["alice".into(), uuid.clone()]).unwrap(), vec!["1".to_string(), uuid]);
         assert!(resolve(&people, &["Bob".into()]).is_err()); // ambiguous
@@ -209,8 +208,8 @@ mod tests {
     }
 
     #[test]
-    fn file_name_cannot_escape_target() {
-        let a = Asset { id: "x".into(), original_file_name: "../../etc/passwd".into() };
-        assert_eq!(file_name(&a), "x_.._.._etc_passwd");
+    fn album_json_uses_album_name() {
+        let a: Vec<Named> = serde_json::from_str(r#"[{"id":"a","albumName":"Family"}]"#).unwrap();
+        assert_eq!(find(&a, "family").unwrap(), Some("a".into()));
     }
 }
