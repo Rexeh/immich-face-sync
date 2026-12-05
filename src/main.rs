@@ -172,21 +172,57 @@ fn run_job(agent: &ureq::Agent, base: &str, job: &Job) -> Res<()> {
     Ok(())
 }
 
+/// How long to wait for Immich at startup, and how soon to retry after a failed run.
+const STARTUP_WAIT: Duration = Duration::from_secs(300);
+const RETRY_AFTER_FAILURE: u64 = 300;
+
+/// Waits until Immich answers its (unauthenticated) ping, so a sidecar started alongside
+/// immich-server doesn't fail its first run and then sleep for a whole interval.
+fn wait_for_immich(agent: &ureq::Agent, base: &str) {
+    let url = format!("{base}/api/server/ping");
+    let step = Duration::from_secs(5);
+    let mut waited = Duration::ZERO;
+    while let Err(e) = agent.get(&url).call() {
+        if waited.is_zero() {
+            eprintln!("waiting for Immich at {base}: {e}");
+        }
+        if waited >= STARTUP_WAIT {
+            eprintln!("Immich still unreachable after {}s, trying anyway", waited.as_secs());
+            return;
+        }
+        thread::sleep(step);
+        waited += step;
+    }
+}
+
+/// Seconds to sleep before the next run: retry sooner (but never later than usual) after a failure.
+fn next_wait(interval: u64, failed: bool) -> u64 {
+    if failed {
+        interval.min(RETRY_AFTER_FAILURE)
+    } else {
+        interval
+    }
+}
+
 fn main() -> Res<()> {
     let path = std::env::var("CONFIG").unwrap_or_else(|_| "/config/config.toml".into());
     let cfg: Config = toml::from_str(&fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?)?;
     let base = cfg.immich_url.trim_end_matches('/');
     let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(60)).build();
+    wait_for_immich(&agent, base);
     loop {
+        let mut failed = false;
         for job in &cfg.job {
             if let Err(e) = run_job(&agent, base, job) {
                 eprintln!("{}: {e}", job.album);
+                failed = true;
             }
         }
         if cfg.interval == 0 {
-            return Ok(());
+            // One-shot mode (e.g. cron): a non-zero exit code makes failures visible.
+            return if failed { Err("one or more jobs failed".into()) } else { Ok(()) };
         }
-        thread::sleep(Duration::from_secs(cfg.interval));
+        thread::sleep(Duration::from_secs(next_wait(cfg.interval, failed)));
     }
 }
 
@@ -205,6 +241,13 @@ mod tests {
         assert_eq!(resolve(&people, &["alice".into(), uuid.clone()]).unwrap(), vec!["1".to_string(), uuid]);
         assert!(resolve(&people, &["Bob".into()]).is_err()); // ambiguous
         assert!(resolve(&people, &["Eve".into()]).is_err()); // unknown
+    }
+
+    #[test]
+    fn retries_sooner_after_failure() {
+        assert_eq!(next_wait(3600, false), 3600);
+        assert_eq!(next_wait(3600, true), RETRY_AFTER_FAILURE);
+        assert_eq!(next_wait(60, true), 60); // never later than the normal interval
     }
 
     #[test]
